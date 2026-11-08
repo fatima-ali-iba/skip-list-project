@@ -1,0 +1,6 @@
+Papers that could not be downloaded as PDF:
+
+[4] 04_Bagchi_2002_Biased_Skip_Lists.pdf
+    Title: Biased Skip Lists (Bagchi, Buchsbaum, Goodrich, ISAAC 2002)
+    Link:  https://doi.org/10.1007/3-540-36136-7_1
+    Reason: Springer returns a paywalled landing page, no PDF link.
