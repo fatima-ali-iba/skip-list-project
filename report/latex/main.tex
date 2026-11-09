@@ -1,0 +1,1212 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[a4paper,margin=2.5cm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{xcolor}
+\usepackage{microtype}
+\usepackage[font=small,labelfont=bf]{caption}
+\usepackage{subcaption}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage[colorlinks=true,linkcolor=blue!50!black,citecolor=blue!50!black,urlcolor=blue!50!black]{hyperref}
+\usepackage[capitalise,noabbrev]{cleveref}
+
+\graphicspath{{figures/}}
+
+% float placement: fill pages, tighter spacing around floats
+\renewcommand{\topfraction}{0.9}
+\renewcommand{\bottomfraction}{0.8}
+\renewcommand{\textfraction}{0.07}
+\renewcommand{\floatpagefraction}{0.8}
+\setcounter{topnumber}{3}
+\setcounter{totalnumber}{5}
+\setlength{\textfloatsep}{12pt plus 2pt minus 4pt}
+\setlength{\floatsep}{10pt plus 2pt minus 2pt}
+\setlength{\intextsep}{10pt plus 2pt minus 2pt}
+
+% unique hyperref anchors for algorithm line numbers
+\makeatletter
+\def\theHALG@line{\thealgorithm.\arabic{ALG@line}}
+\makeatother
+
+\newtheorem{theorem}{Theorem}
+\newtheorem{lemma}[theorem]{Lemma}
+\newtheorem{corollary}[theorem]{Corollary}
+\theoremstyle{definition}
+\newtheorem{definition}[theorem]{Definition}
+\theoremstyle{remark}
+\newtheorem{remark}[theorem]{Remark}
+
+\newcommand{\E}{\mathbb{E}}
+\newcommand{\Lp}{L(n)}
+\newcommand{\NIL}{\textsc{nil}}
+\algrenewcommand\algorithmicrequire{\textbf{Input:}}
+\algrenewcommand\algorithmicensure{\textbf{Output:}}
+
+\title{\textbf{Skip Lists: A Probabilistic Alternative to Balanced Trees}\\[0.4em]
+\large An exposition of Pugh (1990) and its follow-up work}
+\author{Fatima Ali \quad (ERP 36203)\\[0.2em]
+\normalsize Algorithms, Fall 2026}
+\date{November 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent
+Balanced search trees answer search, insertion and deletion queries in $O(\log n)$ time,
+but they keep their balance through rotation rules that are notoriously difficult to
+implement correctly. Pugh's skip list~\cite{pugh90} replaces those rules with coin flips:
+it is a sorted linked list in which every node is promoted to higher ``express lanes'' at
+random, and it achieves the same expected bounds with a few lines of code. This report gives
+a self-contained exposition of the skip list: its structure, its search, insertion and
+deletion algorithms, and Pugh's backwards analysis, which shows that a search costs at most
+$\Lp/p + 1/(1-p)$ steps in expectation and that the structure uses $1/(1-p)$ pointers per node.
+We then study two follow-up designs in depth: the deterministic 1-2-3 skip list of Munro,
+Papadakis and Sedgewick~\cite{munro92}, which is a 2-3-4 tree in disguise and gives
+worst-case logarithmic bounds, and the learning-augmented skip list of Fu et
+al.~\cite{fu25}, which uses predicted query frequencies to set node levels. All three
+structures and an AVL tree baseline were implemented in Python with instrumented operation
+counts and evaluated in eight experiments. The measurements stay below Pugh's bound at every
+size up to $n=10^6$, reproduce his table for the choice of $p$ to within a few percent, and
+confirm that the learning-augmented skip list reaches near-constant search cost on highly
+skewed (Zipf $s>1$) workloads while staying within about $1.1\times$ of a standard skip list
+when its predictions are wrong. The experiments also expose two points that the literature
+states only implicitly: the learned levels help only with a search that stops at the first
+level where the key is found, and the per-insertion cost of a skip list depends on the
+insertion order even though the final structure does not.
+\end{abstract}
+
+
+%======================================================================
+\section{Introduction}
+\label{sec:intro}
+%======================================================================
+
+\subsection{The ordered dictionary problem}
+
+We want to maintain a dynamic set $S$ of $n$ keys drawn from a totally ordered universe
+under three operations, $\textsc{Search}(x)$, $\textsc{Insert}(x)$ and $\textsc{Delete}(x)$,
+each in $O(\log n)$ time, while keeping the keys in sorted order so that range queries and
+ordered traversal are cheap. This is the \emph{ordered dictionary} problem. Two simple
+solutions sit at opposite extremes. A sorted linked list supports updates by local pointer
+changes but needs $\Theta(n)$ time to locate a key. A binary search tree locates keys in time
+proportional to its height, but that height depends on the input: inserting keys in sorted
+order produces a path of length $n$. If the input could be randomly permuted, an unbalanced
+tree would work well with high probability, but queries usually arrive on-line, so this is
+impractical~\cite[first paragraph]{pugh90}.
+
+\subsection{Why balanced trees are unsatisfying}
+
+Balanced trees---AVL trees (1962), red-black trees (Guibas and Sedgewick, 1978), 2-3 trees and
+B-trees---restore logarithmic height by rearranging the tree after every update so that a
+balance condition holds. The price is algorithmic complexity. Munro, Papadakis and Sedgewick
+observe that such trees ``are rarely used for main memory applications'' because ``they seem
+too hard or complicated to implement'', and that red-black implementations are ``notoriously
+complicated because of the numerous cases that arise involving single and double rotations on
+the left and the right''~\cite[\S1, \S4]{munro92}. Pugh adds a constant-factor argument:
+balanced-tree algorithms are usually written recursively, removing the recursion is
+``intimidating'', and so most implementations never receive the optimisations that would make
+them fast~\cite[``Constant factors'']{pugh90}. Our own AVL implementation illustrates the
+point: it performs on average $0.70$ rotations per insertion on random input and $1.00$ on
+sorted input (\cref{sec:exp4}), each of which is one of four distinct rebalancing cases.
+
+\subsection{Pugh's idea: balance by coin flips}
+
+Pugh's skip list~\cite{pugh90} is a sorted linked list augmented with extra forward pointers
+that skip over many nodes at once. Each node receives a random \emph{level} when it is
+inserted; a node of level $k$ has $k$ forward pointers, and its $i$-th pointer leads to the
+next node of level at least $i$. With promotion probability $p=1/2$, about half the nodes
+appear on level~2, a quarter on level~3, and so on, which mimics a perfectly balanced
+structure on average. Levels never change after insertion and no rebalancing is ever done.
+
+The crucial property is where the randomness comes from. A skip list's shape is determined
+only by the number of elements and the outcomes of the random number generator; ``the
+sequence of operations that produced the current skip list does not
+matter''~\cite[``Probabilistic Philosophy'']{pugh90}. Expected bounds are therefore taken
+over the algorithm's own coin flips and hold for \emph{every} input sequence, exactly as for
+quicksort with a random pivot. The one caveat, stated by Pugh, is that an adversary must not
+be able to observe the levels; otherwise it could, for example, delete every node that is not
+of level~1. Successive operations are also not independent: searching twice for the same key
+costs exactly the same both times.
+
+\subsection{History and main result}
+
+Randomised balancing had been tried before: Sprugnoli's randomly balanced trees (1981) depend
+on the operation history and resisted analysis, and Aragon and Seidel's randomised search
+trees (treaps) appeared in 1989~\cite[``Related work'']{pugh90}. Pugh's contribution was a
+structure that is both simple to implement and simple to analyse. Writing
+$\Lp = \log_{1/p} n$, his main result is:
+
+\begin{quote}
+\emph{The expected length of a search path in a skip list of $n$ elements is at most
+$\Lp/p + 1/(1-p)$, so a search makes at most $\Lp/p + 1/(1-p) + 1$ comparisons in
+expectation; the expected number of pointers per node is $1/(1-p)$; and an insertion or a
+deletion costs a search plus work proportional to the level of the affected node.}
+\end{quote}
+
+\subsection{Contributions and outline}
+
+This report (i) presents the structure and its algorithms on a single running example
+(\cref{sec:structure}); (ii) reproves Pugh's bounds in full, making explicit where
+independence is used, and reproduces his analysis of the choice of $p$
+(\cref{sec:analysis}); (iii) explains the deterministic 1-2-3 skip list and its
+correspondence with 2-3-4 trees, and the learning-augmented skip list together with the
+precise form of its guarantees (\cref{sec:followup}); (iv) evaluates Python implementations
+of all structures against an AVL baseline in eight experiments (\cref{sec:experiments});
+and (v) discusses skip lists in real systems and open directions (\cref{sec:discussion}).
+All figures, including the running-example drawings, were produced by our own code from our
+own implementations.
+
+%======================================================================
+\section{The skip list structure and its algorithms}
+\label{sec:structure}
+%======================================================================
+
+\subsection{Structure}
+
+A skip list consists of a \emph{header} node, the data nodes in increasing key order, and a
+sentinel \NIL{} whose key is larger than every legal key and which terminates every
+level~\cite[``Initialization'']{pugh90}. Level~1 is an ordinary sorted linked list containing
+every key. A node of level $k$ also appears on levels $2,\dots,k$, and its $i$-th forward pointer
+points to the next node whose level is at least $i$. The header has $\mathit{MaxLevel}$
+forward pointers; those above the current \emph{list level} (the maximum level present) point
+to \NIL. The level of a node is chosen by \textsc{RandomLevel} (\cref{alg:randomlevel}),
+which flips a $p$-biased coin until it fails:
+\begin{equation}
+\Pr[\text{level} = i] = p^{\,i-1}(1-p), \qquad i = 1, 2, \dots,
+\label{eq:leveldist}
+\end{equation}
+truncated at $\mathit{MaxLevel}$. Levels are generated without reference to the number of
+elements in the list~\cite[``Choosing a Random Level'']{pugh90}.
+
+\begin{algorithm}[htbp]
+\caption{\textsc{RandomLevel} (Pugh~\cite[Fig.~5]{pugh90}).}
+\label{alg:randomlevel}
+\begin{algorithmic}[1]
+\State $\mathit{lvl} \gets 1$
+\While{$\mathrm{random}() < p$ \textbf{and} $\mathit{lvl} < \mathit{MaxLevel}$}
+  \State $\mathit{lvl} \gets \mathit{lvl}+1$
+\EndWhile
+\State \Return $\mathit{lvl}$
+\end{algorithmic}
+\end{algorithm}
+
+\paragraph{Running example.} Throughout the report we use the ten keys
+$3, 7, 12, 19, 24, 31, 38, 45, 52, 60$ with $p=1/2$ and $\mathit{MaxLevel}=4$. With our
+fixed random seed, \textsc{RandomLevel} produced the levels shown in \cref{tab:ex1} and
+\cref{fig:ex1}. Six of the ten nodes have level~1, four reach level~$\ge 2$ and two reach
+level~$\ge 3$, against the expected $5$, $5$ and $2.5$. The list has 17 forward pointers,
+$1.7$ per node, against the expected $1/(1-p)=2$; small samples vary.
+
+\begin{table}[h]
+\centering
+\caption{Levels of the running example (seed 859).}
+\label{tab:ex1}
+\begin{tabular}{l*{10}{c}}
+\toprule
+key   & 3 & 7 & 12 & 19 & 24 & 31 & 38 & 45 & 52 & 60 \\
+\midrule
+level & 1 & 3 & 2  & 1  & 1  & 1  & 4  & 1  & 1  & 2 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.75\textwidth]{ex1_structure.png}
+\caption{The running example as a skip list with $p=1/2$ (our own drawing, generated from
+our implementation). Each column is a node; a node of level $k$ has forward pointers on
+levels L1--L$k$.}
+\label{fig:ex1}
+\end{figure}
+
+\subsection{Search}
+
+A search starts at the top level of the header, moves right while the next key is smaller
+than the target, and drops one level otherwise (\cref{alg:search}). When no further progress
+is possible on level~1, the search stands immediately before the position of the target, so
+the invariant $x.\mathit{key} < \mathit{searchKey} \le x.\mathit{forward}[1].\mathit{key}$
+holds and a final equality test decides the outcome~\cite[Fig.~2]{pugh90}.
+
+\begin{algorithm}[htbp]
+\caption{\textsc{Search} (Pugh~\cite[Fig.~2]{pugh90}).}
+\label{alg:search}
+\begin{algorithmic}[1]
+\Require list, $\mathit{searchKey}$
+\State $x \gets \mathit{list.header}$ \Comment{invariant: $x.\mathit{key} < \mathit{searchKey}$}
+\For{$i \gets \mathit{list.level}$ \textbf{downto} $1$}
+  \While{$x.\mathit{forward}[i].\mathit{key} < \mathit{searchKey}$}
+    \State $x \gets x.\mathit{forward}[i]$
+  \EndWhile
+\EndFor
+\State $x \gets x.\mathit{forward}[1]$ \Comment{$x$ is the first node with key $\ge$ searchKey}
+\If{$x.\mathit{key} = \mathit{searchKey}$} \State \Return $x.\mathit{value}$
+\Else \State \Return \textit{failure}
+\EndIf
+\end{algorithmic}
+\end{algorithm}
+
+In the running example, a search for $45$ (\cref{fig:ex2}) tests $38<45$ on L4 and moves to
+$38$; it then finds $\NIL \not< 45$ on L4 and on L3, $60 \not< 45$ on L2 and $45 \not< 45$
+on L1, dropping each time. The search makes one right move, three drops and six key
+comparisons. Read backwards, the path climbs $38$'s tower and then moves left along L4 to the
+header---exactly the ``up and to the left'' walk that the analysis of \cref{sec:analysis}
+studies.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.75\textwidth]{ex2_search.png}
+\caption{Searching for $45$ in the running example: one right move, three drops and six
+comparisons. The dashed arrow is the final step $x \gets x.\mathit{forward}[1]$.}
+\label{fig:ex2}
+\end{figure}
+
+\subsection{Insertion and deletion}
+
+Insertion and deletion perform the same search while recording an \emph{update vector}:
+$\mathit{update}[i]$ is the rightmost node of level $\ge i$ that lies to the left of the
+position being changed~\cite[Figs.~3--4]{pugh90}. An insertion then draws a level
+$\ell$ for the new node, raises the list level if $\ell$ exceeds it (initialising the new
+entries of $\mathit{update}$ to the header), and splices the node into levels $1,\dots,\ell$.
+A deletion splices the node out of every level on which it appears and then lowers the list
+level while the header's top pointer is \NIL{} (\cref{alg:insdel}).
+
+\begin{algorithm}[htbp]
+\caption{\textsc{Insert} and \textsc{Delete} (Pugh~\cite[Fig.~4]{pugh90}).}
+\label{alg:insdel}
+\begin{algorithmic}[1]
+\Procedure{Insert}{list, $\mathit{searchKey}$, $\mathit{newValue}$}
+  \State $x \gets \mathit{list.header}$
+  \For{$i \gets \mathit{list.level}$ \textbf{downto} $1$}
+    \While{$x.\mathit{forward}[i].\mathit{key} < \mathit{searchKey}$} $x \gets x.\mathit{forward}[i]$ \EndWhile
+    \State $\mathit{update}[i] \gets x$
+  \EndFor
+  \State $x \gets x.\mathit{forward}[1]$
+  \If{$x.\mathit{key} = \mathit{searchKey}$} $x.\mathit{value} \gets \mathit{newValue}$
+  \Else
+    \State $\mathit{lvl} \gets \textsc{RandomLevel}()$
+    \If{$\mathit{lvl} > \mathit{list.level}$}
+      \For{$i \gets \mathit{list.level}+1$ \textbf{to} $\mathit{lvl}$} $\mathit{update}[i] \gets \mathit{list.header}$ \EndFor
+      \State $\mathit{list.level} \gets \mathit{lvl}$
+    \EndIf
+    \State $x \gets \textsc{MakeNode}(\mathit{lvl}, \mathit{searchKey}, \mathit{newValue})$
+    \For{$i \gets 1$ \textbf{to} $\mathit{lvl}$}
+      \State $x.\mathit{forward}[i] \gets \mathit{update}[i].\mathit{forward}[i]$
+      \State $\mathit{update}[i].\mathit{forward}[i] \gets x$
+    \EndFor
+  \EndIf
+\EndProcedure
+\Statex
+\Procedure{Delete}{list, $\mathit{searchKey}$}
+  \State compute $\mathit{update}[1..\mathit{list.level}]$ and $x$ exactly as in \textsc{Insert}
+  \If{$x.\mathit{key} = \mathit{searchKey}$}
+    \For{$i \gets 1$ \textbf{to} $\mathit{list.level}$}
+      \If{$\mathit{update}[i].\mathit{forward}[i] \ne x$} \textbf{break} \EndIf
+      \State $\mathit{update}[i].\mathit{forward}[i] \gets x.\mathit{forward}[i]$
+    \EndFor
+    \While{$\mathit{list.level} > 1$ \textbf{and} $\mathit{list.header.forward}[\mathit{list.level}] = \NIL$}
+      \State $\mathit{list.level} \gets \mathit{list.level} - 1$
+    \EndWhile
+  \EndIf
+\EndProcedure
+\end{algorithmic}
+\end{algorithm}
+
+\Cref{fig:ex3} shows the insertion of $28$. The search records $\mathit{update}[4]=$ header,
+$\mathit{update}[3]=7$, $\mathit{update}[2]=12$ and $\mathit{update}[1]=24$.
+\textsc{RandomLevel} returns $2$, so only levels~1 and~2 are spliced. The operation costs
+nine comparisons (the search) plus four pointer writes, two per level of the new node.
+\Cref{fig:ex4} shows the deletion of $12$: the search gives
+$\mathit{update}[1]=\mathit{update}[2]=7$, and each level on which $12$ appears is re-pointed
+past it, at a cost of six comparisons and two pointer writes. No other node changes level, and
+the list level stays~4 because $38$ still reaches L4. In both cases the cost is that of a search
+plus a term proportional to the level of the node, as Pugh states~\cite[``Analysis of skip
+list algorithms'']{pugh90}.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.75\textwidth]{ex3_insert.png}
+\caption{Inserting $28$ with level $2$. The update vector records, per level, the last node
+visited; the new node is spliced in after $\mathit{update}[1]=24$ and $\mathit{update}[2]=12$
+(four pointer writes).}
+\label{fig:ex3}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.75\textwidth]{ex4_delete.png}
+\caption{Deleting $12$: the predecessors $\mathit{update}[1]=\mathit{update}[2]=7$ are
+re-pointed past it (green), two pointer writes in total.}
+\label{fig:ex4}
+\end{figure}
+
+\paragraph{Other operations.} Because level~1 is a sorted list, ordered iteration is a walk
+along level~1, and a range query $[lo, hi]$ is a search for $lo$ followed by a level-1 walk
+until a key exceeds $hi$. Our implementation provides both. It stores a \emph{set} of keys,
+so a duplicate insertion returns \textsf{False} instead of overwriting an associated value.
+
+%======================================================================
+\section{Probabilistic analysis}
+\label{sec:analysis}
+%======================================================================
+
+Throughout this section $n$ is the number of elements, $p\in(0,1)$ the promotion probability,
+and $\Lp=\log_{1/p} n$. Pugh chooses $\Lp$ because it is the level on which we expect $1/p$
+nodes: $n\,p^{\Lp-1} = 1/p$~\cite[``Defining $L(n)$'']{pugh90}. We measure the cost of a
+search by the \emph{length of its search path}, the number of right moves plus drops; the
+number of comparisons is one more than this length~\cite[``Number of comparisons'']{pugh90}.
+Like Pugh, we ignore the $\mathit{MaxLevel}$ cap; with $\mathit{MaxLevel}=L(N)$ its effect is negligible.
+
+\subsection{Expected search cost: the backwards analysis}
+
+\begin{theorem}[Pugh~\cite{pugh90}]
+\label{thm:pugh}
+In a skip list of $n$ elements with promotion probability $p$, the expected length of the
+search path for any key is at most
+\[
+\frac{\Lp}{p} + \frac{1}{1-p} = O(\log n),
+\]
+and the expected number of comparisons is at most $\Lp/p + 1/(1-p) + 1$.
+\end{theorem}
+
+\begin{proof}
+We trace the search path \emph{backwards}, starting from the node at which the search
+leaves level~1 and walking up and to the left until we reach the top of the header.
+
+\emph{Step 1: deferred decisions.} Although all levels are fixed before the search starts, we
+may pretend that the level of a node is revealed only when the backward walk first looks at it.
+This is legitimate because levels are independent of each other and of the keys: the nodes to
+the left of the current position have not yet been examined, so their levels are still
+distributed according to~\eqref{eq:leveldist}, regardless of what has been revealed so far.
+\emph{This is the point at which independence is used.}
+
+\emph{Step 2: one step of the walk.} Suppose the walk is at the $i$-th forward pointer of a
+node $x$, and all we know is that $\mathrm{level}(x)\ge i$ (Pugh's ``situation a'',
+\cite[Fig.~6]{pugh90}). Assume for now that $x$ is not the header, i.e.\ that the list extends
+infinitely to the left. Then:
+\begin{itemize}
+\item with probability $1-p$, $\mathrm{level}(x)=i$; the forward search must have reached $x$
+from the left on level $i$, so the backward walk moves \emph{left} and still has to climb
+(situation b);
+\item with probability $p$, $\mathrm{level}(x)>i$; the forward search arrived at level $i$ by
+dropping from level $i+1$ at $x$, so the backward walk moves \emph{up} (situation c).
+\end{itemize}
+The probability $p$ here is exactly $\Pr[\mathrm{level}\ge i+1 \mid \mathrm{level}\ge i]$,
+which by~\eqref{eq:leveldist} does not depend on $i$.
+
+\emph{Step 3: the recurrence.} Let $C(k)$ be the expected length of a backward path that climbs
+$k$ levels in an infinite list. Then $C(0)=0$ and
+\[
+C(k) = (1-p)\bigl(1 + C(k)\bigr) + p\bigl(1 + C(k-1)\bigr).
+\]
+Rearranging gives $p\,C(k) = 1 + p\,C(k-1)$, so $C(k) = 1/p + C(k-1)$ and therefore
+\[
+C(k) = k/p .
+\]
+
+\emph{Step 4: climbing to level $\Lp$.} The infinite-list assumption is pessimistic: when the
+backward walk reaches the header it only climbs and never moves left. Hence the expected length
+of the part of the path that climbs from level~1 to level $\Lp$ is at most $(\Lp-1)/p$.
+
+\emph{Step 5: left moves above level $\Lp$.} Every left move made above level $\Lp$ passes a
+node of level at least $\Lp$. The expected number of such nodes in the whole list is
+$n\,p^{\Lp-1} = 1/p$, which bounds the expected number of these left moves.
+
+\emph{Step 6: up moves above level $\Lp$.} Let $M$ be the maximum level in the list. Since a
+node has level greater than $k$ with probability $p^k$,
+$\Pr[M>k] = 1-(1-p^k)^n \le n\,p^k$. Writing $k=\Lp+j$ gives $\Pr[M > \Lp + j] \le p^j$ for
+$j\ge 0$, and therefore
+\[
+\E[M] \le \Lp + \sum_{j\ge0} \Pr[M>\Lp+j] \le \Lp + \sum_{j\ge 0} p^j = \Lp + \frac{1}{1-p}.
+\]
+So the expected number of up moves above level $\Lp$ is at most $1/(1-p)$.
+
+\emph{Step 7: total.} By linearity of expectation the expected path length is at most
+\[
+\frac{\Lp-1}{p} + \frac{1}{p} + \frac{1}{1-p} = \frac{\Lp}{p} + \frac{1}{1-p}.
+\]
+Since one comparison is made at each position of the path, the expected number of comparisons
+is one more.
+\end{proof}
+
+\paragraph{Remarks.} (i) Step~4 gives the sharper bound $(\Lp-1)/p$ for the climb to level
+$\Lp$; the looser statement ``at most $\Lp/p$'' that is sometimes quoted is consistent with it.
+(ii) The bound is tight in practice: the exact analysis of Papadakis, Munro and Poblete shows
+that for $p=1/2$ and $p=1/4$ it exceeds the exact expected cost by at most two
+comparisons~\cite[``Additional work on skip lists'']{pugh90}. (iii) The bound holds for every
+key and every insertion sequence; only the coin flips are random.
+
+\subsection{The distribution of the search cost}
+
+Pugh also bounds the whole distribution of the cost~\cite[box ``Probabilistic
+analysis'']{pugh90}. In an infinite list, the number of left moves before an up move is a
+geometric (negative binomial) random variable, so climbing one level costs $1+\mathrm{NB}(1,p)$
+and climbing to level $\Lp$ costs $(\Lp-1)+\mathrm{NB}(\Lp-1,p)$. Above $\Lp$ the left moves
+are bounded by a binomial $\mathrm{B}(n, 1/(np))$ and the excess height by
+$\mathrm{NB}(1,1-p)+1$. The sum is a random variable that dominates the path length
+stochastically and has mean $\Lp/p + 1/(1-p)$; its variance is less than
+$(1-p)\Lp/p^2 + p/(1-p)^2 + (2p-1)/p^2$. This is the variance of an upper-bound variable, not a
+bound on the variance of the true cost, but it yields strong tail bounds: for $p=1/2$ and
+$n=4096$ the probability that a search path exceeds three times its expected length is less
+than one in 200 million~\cite[Fig.~8]{pugh90}, and in a list of 1000 elements a search takes
+more than five times its expected time with probability about $10^{-18}$~\cite[``Type of
+performance bound'']{pugh90}.
+
+\subsection{Expected space}
+
+\begin{theorem}[Space]
+\label{thm:space}
+The expected number of forward pointers per node is $1/(1-p)$, so a skip list of $n$ elements
+uses $n/(1-p) + \mathit{MaxLevel} = O(n)$ pointers in expectation.
+\end{theorem}
+
+\begin{proof}
+A node has as many forward pointers as its level. By~\eqref{eq:leveldist},
+$\Pr[\mathrm{level}\ge i] = p^{\,i-1}$, so
+\[
+\E[\mathrm{level}] = \sum_{i\ge1} \Pr[\mathrm{level}\ge i] = \sum_{i\ge1} p^{\,i-1} = \frac{1}{1-p}.
+\]
+Summing over the $n$ nodes by linearity of expectation and adding the header's
+$\mathit{MaxLevel}$ pointers gives the claim. The $\mathit{MaxLevel}$ cap only reduces the count.
+\end{proof}
+
+For $p=1/4$ this is $1\tfrac13$ pointers per element, which Pugh highlights as a strong point of
+the structure: unlike balanced trees, a skip list stores no balance or priority information.
+The same argument bounds the update cost: an insertion or deletion costs a search plus one
+splice per level of the node, i.e.\ $1/(1-p)$ splices in expectation. In our implementation an
+insertion writes two pointers per level and a deletion one, giving $2/(1-p)$ and $1/(1-p)$
+pointer writes respectively.
+
+\subsection{\texorpdfstring{Choosing $p$ and $\mathit{MaxLevel}$}{Choosing p and MaxLevel}}
+
+The leading term of the search cost is
+\[
+\frac{\Lp}{p} = \frac{\ln n}{p\,\ln(1/p)},
+\]
+which is minimised when $p\ln(1/p)$ is maximised, i.e.\ at $p=1/e$. Normalising to $p=1/2$
+gives Pugh's Table~1~\cite[``Choosing $p$'']{pugh90}, reproduced in the first two columns of
+\cref{tab:ptable}. Smaller $p$ saves space but makes searches slower and more variable. Since
+$p=1/4$ has the same normalised search time as $p=1/2$ while using $1.33$ rather than $2$
+pointers per node, and slightly improves constant factors that depend on $\Lp$ rather than
+$\Lp/p$, Pugh recommends $p=1/4$ \emph{unless the variability of running times is a primary
+concern, in which case $p$ should be $1/2$}. When $1/p$ is a power of two, a level can be
+generated from $(\log_2 1/p)/(1-p)$ random bits on average.
+
+For $\mathit{MaxLevel}$, Pugh chooses $L(N)$ for an upper bound $N$ on the number of elements;
+with $p=1/2$, $\mathit{MaxLevel}=16$ suffices for up to $2^{16}$ elements~\cite[``Determining
+MaxLevel'']{pugh90}. A search simply starts at the current list level (``Don't worry, be
+happy''), which by Step~6 above adds only a small constant to the expected cost. The
+alternative of capping levels dynamically (``fix the dice'') works in practice but destroys the
+analysis, because levels are then no longer independent of the operation history.
+
+\begin{table}[htbp]
+\centering
+\caption{Pugh's Table~1~\cite{pugh90} and our reproduction (experiment~3; $n=10^5$, 5 seeds,
+20{,}000 searches per seed). ``Measured'' search cost is mean comparisons normalised to
+$p=1/2$; the third column normalises Pugh's full bound $\Lp/p+1/(1-p)+1$ instead of only its
+leading term.}
+\label{tab:ptable}
+\begin{tabular}{lcccccc}
+\toprule
+& \multicolumn{3}{c}{normalised search time} & & \multicolumn{2}{c}{pointers per node} \\
+\cmidrule{2-4}\cmidrule{6-7}
+$p$ & Pugh & full bound & measured & mean comparisons & Pugh & measured \\
+\midrule
+$1/2$  & 1.00 & 1.000 & 1.000 & $33.25\pm1.04$ & 2.00 & $2.001\pm0.004$ \\
+$1/e$  & 0.94 & 0.935 & 0.911 & $30.30\pm0.73$ & 1.58 & $1.582\pm0.003$ \\
+$1/4$  & 1.00 & 0.982 & 0.994 & $33.06\pm2.80$ & 1.33 & $1.334\pm0.001$ \\
+$1/8$  & 1.33 & 1.282 & 1.259 & $41.87\pm4.55$ & 1.14 & $1.143\pm0.001$ \\
+$1/16$ & 2.00 & 1.891 & 1.793 & $59.63\pm4.57$ & 1.07 & $1.067\pm0.001$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+%======================================================================
+\section{Follow-up work}
+\label{sec:followup}
+%======================================================================
+
+\subsection{Deterministic skip lists: the 1-2-3 skip list}
+\label{sec:det}
+
+Munro, Papadakis and Sedgewick~\cite{munro92} ask whether the simplicity of skip lists can be
+kept while obtaining \emph{worst-case} logarithmic bounds. Their starting point is a perfectly
+balanced skip list, in which every second node of height $\ge h$ also has height $\ge h+1$.
+Searches are logarithmic but updates would require global restructuring. They relax the
+condition to a \emph{gap invariant}~\cite[\S2]{munro92}:
+
+\begin{definition}[Gap invariant]
+Between any two consecutive nodes of height $\ge h$ (including the header and the tail
+sentinel), the number of nodes of height exactly $h-1$---the \emph{gap}---is between $1$ and
+$2$ (the 1-2 skip list) or between $1$ and $3$ (the 1-2-3 skip list).
+\end{definition}
+
+\paragraph{Correspondence with 2-3-4 trees.} Read every gap as one node of a search tree whose
+keys are the elements of the gap. A gap of $g$ elements separates $g+1$ gaps on the level
+below, so it is a tree node with $g+1$ children. Gaps of size 1--2 therefore give a 2-3 tree,
+and gaps of size 1--3 give a \emph{2-3-4 tree}~\cite[\S2, \S4, Fig.~3]{munro92}. Raising the
+height of a node splits a tree node, lowering it merges or borrows, and every root-to-leaf path
+has length equal to the height of the skip list~\cite[\S5]{munro92}. \Cref{fig:ex5} shows the
+running example inserted in increasing order into a 1-2-3 skip list: $19$ reaches height~3,
+$7$, $31$ and $45$ height~2, and all other keys height~1. On level~3 the gaps on either side of
+$19$ are $\{7\}$ and $\{31,45\}$; on level~2 they are $\{3\}$, $\{12\}$, $\{24\}$, $\{38\}$ and
+$\{52,60\}$. Each gap is a node of the 2-3-4 tree drawn below the list.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.72\textwidth]{ex5_123_skiplist.png}
+\caption{The running example in a 1-2-3 skip list (keys inserted in increasing order) and the
+corresponding 2-3-4 tree. Every gap holds one to three nodes of the height just below; each gap
+is one tree node.}
+\label{fig:ex5}
+\end{figure}
+
+\paragraph{Top-down insertion.} Insertion works in one pass from the top
+(\cref{alg:det}). Whenever the gap that the search is about to drop into contains three nodes,
+the middle one is raised one level, which splits the corresponding 2-3-4 node before it can
+overflow; then the search drops. At the bottom the new key is inserted with height~1. Because
+every gap on the search path has at most two nodes when the insertion reaches it, the result
+satisfies the invariant. If the top level of the header becomes non-empty, a new top level is
+added. In the example of~\cite[\S4]{munro92}, inserting $20$ into their Fig.~3(a) raises $48$
+and $39$; our implementation reproduces their Figs.~3, 4 and 5 exactly.
+
+\begin{algorithm}[htbp]
+\caption{Top-down insertion into a 1-2-3 skip list (sketch after~\cite[\S4]{munro92}).}
+\label{alg:det}
+\begin{algorithmic}[1]
+\Require key $v$
+\State $x \gets$ header, at the top level $h$
+\While{$h \ge 1$}
+  \State move right from $x$ until the next node of height $\ge h$ has key $\ge v$
+  \If{$h > 1$ \textbf{and} the gap below $x$ on level $h-1$ holds three nodes}
+    \State raise the middle node of that gap to height $h$ \Comment{split a 2-3-4 node}
+    \State move right again if $v$ now lies beyond the raised node
+  \EndIf
+  \State drop: $h \gets h-1$
+\EndWhile
+\State insert $v$ as a node of height $1$ at the position reached
+\If{the header's top level now contains a data node} add a new top level \EndIf
+\end{algorithmic}
+\end{algorithm}
+
+\paragraph{Top-down deletion.} Deletion is described in prose only~\cite[\S4]{munro92}. On the
+way down, each gap that the search enters is made larger than minimal, either by \emph{merging}
+it with a neighbouring gap (lowering the separating node) or by \emph{borrowing} from a
+neighbour (lowering the separator and raising one node of the neighbour); the right neighbour
+is used for the first gap of a level and the left neighbour otherwise. At the bottom the
+height-1 node is removed; if the key to be deleted is taller, it is first swapped with its
+height-1 neighbour. Deleting $55$ from their Fig.~4 lowers $48$ and raises $39$, giving their
+Fig.~5, which our tests also reproduce.
+
+\paragraph{Representation and cost.} Munro et al.\ store each level as linked nodes with only a
+key, a right pointer and a down pointer, using a dummy head and sentinels \emph{bottom} and
+\emph{tail}; keys are ``pulled back'' into the node where they are compared, giving a
+representation ``between what one might view as a skip list and a binary
+tree''~\cite[\S4, Figs.~6--7]{munro92}. Search, insertion and deletion take $\Theta(\lg n)$
+time in the worst case. A 1-2-3 skip list makes at most $3\lg n + \Theta(1)$ comparisons per
+search in the worst case, and the authors report about $1.2\lg n$ comparisons on
+average~\cite[\S5]{munro92}. Unlike Pugh's skip list, the shape depends on the order of
+operations, so the structure is not history-independent.
+
+\paragraph{A correction to the published insertion code.} Our insertion is a line-by-line
+translation of the C code in~\cite{munro92} with one change. The published routine returns
+before its ``add a new top level'' step when the key is already present. However, splits made
+on the way down can already have filled the top level, and returning early then leaves the
+structure without the extra level that the invariant requires. We execute that step in both
+cases; a regression test covers the situation.
+
+\subsection{Learning-augmented skip lists}
+\label{sec:learned}
+
+Fu, Nguyen, Seo, Zesch and Zhou~\cite{fu25} study search structures that are given
+\emph{predictions} of the query distribution. An oracle supplies predicted query proportions
+$p_1,\dots,p_n\ge0$ with $\sum_i p_i=1$; the true proportions are $f_1,\dots,f_n$. Their
+learning-augmented skip list uses the predictions to place frequently queried items high in the
+structure.
+
+\paragraph{Construction.} The paper numbers levels from $0$ (the bottom list). Its
+Algorithm~1~\cite[\S2]{fu25} builds the list bottom-up (\cref{alg:learned}). Item $i$ is
+promoted to level $\ell$ deterministically if $p_i \ge 2^{\ell-1}/n$; otherwise, if it is on
+level $\ell-1$, it is promoted with probability $1/2$. Construction stops when a level is empty.
+Equivalently, item $i$ is guaranteed to appear on levels $1,\dots,d_i$ with
+\[
+d_i = \max\bigl(0,\; 1 + \lfloor \log_2(n\,p_i) \rfloor\bigr)
+\]
+\cite[Lemma~B.3]{fu25}, and above $d_i$ its height grows by an independent geometric$(1/2)$
+number of levels~\cite[proof of Lemma~B.6]{fu25}. Each doubling of the predicted frequency buys
+one guaranteed level. An item with $p_i<1/n$ has $d_i=0$ and is placed exactly as in a standard
+skip list with $p=1/2$; this is the fallback to random levels. The construction is static: it
+builds the list for a given set of items and predictions in one pass.
+
+\begin{algorithm}[htbp]
+\caption{Learning-augmented skip list construction (Algorithm~1 of~\cite{fu25}; levels numbered
+from 0).}
+\label{alg:learned}
+\begin{algorithmic}[1]
+\Require predicted frequencies $p_1,\dots,p_n$
+\State insert all items at level $0$
+\For{$\ell = 1, 2, \dots$}
+  \If{there are no items at level $\ell-1$} \State \Return the skip list \EndIf
+  \For{each $i \in [n]$}
+    \If{$p_i \ge 2^{\ell-1}/n$} insert $i$ into level $\ell$
+    \ElsIf{$i$ is in level $\ell-1$} insert $i$ into level $\ell$ with probability $1/2$
+    \EndIf
+  \EndFor
+\EndFor
+\end{algorithmic}
+\end{algorithm}
+
+\paragraph{Search.} The analysis of~\cite{fu25} assumes a search that stops as soon as it
+meets the target on \emph{any} level~\cite[\S1]{fu25} (\cref{alg:earlyexit}). This detail is
+essential. Pugh's search always descends to level~1 before testing for equality, so a tall node
+never shortens it. In our experiments the learned levels gave no benefit at all with Pugh's
+search---the cost ratio to a standard skip list was about $1.01$--$1.07$ even with an exact
+oracle (\cref{sec:exp7})---whereas the early-exit search produces the predicted behaviour.
+
+\begin{algorithm}[htbp]
+\caption{Early-exit search, as assumed in the analysis of~\cite{fu25}.}
+\label{alg:earlyexit}
+\begin{algorithmic}[1]
+\State $x \gets$ header
+\For{$i \gets \mathit{list.level}$ \textbf{downto} $1$}
+  \While{$x.\mathit{forward}[i].\mathit{key} < \mathit{key}$} $x \gets x.\mathit{forward}[i]$ \EndWhile
+  \If{$x.\mathit{forward}[i].\mathit{key} = \mathit{key}$} \State \Return found \EndIf
+\EndFor
+\State \Return not found
+\end{algorithmic}
+\end{algorithm}
+
+\paragraph{Running example.} Suppose the ten keys are queried with frequencies $40\%$ ($45$),
+$20\%$ ($12$), $10\%$ ($60$), $6\%$ ($3$) and $4\%$ for each other key. With an exact oracle,
+$n p_i = 4, 2, 1, 0.6$ and $0.4$, so $d_i = 3, 2, 1, 0$ and $0$: key $45$ is guaranteed paper
+level~3 (level~4 in Pugh's numbering), $12$ level~2 and $60$ level~1, while the remaining keys
+receive random levels (\cref{fig:ex6}). The coins happened to raise $31$ to the top level as
+well, which illustrates how low-frequency items still provide balance. The early-exit search
+for $45$ moves once (header to $31$ on the top level), sees $45$ as the next key and stops: one
+move and three comparisons. Pugh's search on the same list must descend to level~1, using five
+moves and seven comparisons.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.8\textwidth]{ex6_learned.png}
+\caption{The running example as a learning-augmented skip list with an exact oracle ($f$ =
+share of queries). Highlighted keys have guaranteed levels. The early-exit search for $45$
+makes one move; the dashed arrow is the look-ahead that finds $45$ without moving to it.}
+\label{fig:ex6}
+\end{figure}
+
+\paragraph{Guarantees.} Let $H(f) = \sum_i f_i \log_2(1/f_i)$ be the entropy of the query
+distribution. ``Search time'' in~\cite{fu25} counts steps (right moves and drops). The main
+results, stated as in the paper, are as follows.
+
+\begin{theorem}[Consistency, {\cite[Thm.~2.1]{fu25}}]
+With probability at least $0.99$ over the construction, the expected search time of the
+learning-augmented skip list is at most
+\[
+20 + 2\sum_i f_i \min\bigl(\log(1/p_i),\, \log n\bigr).
+\]
+\end{theorem}
+
+\begin{theorem}[Lower bound, {\cite[Thm.~2.2]{fu25}}]
+Any skip list has expected search time at least $H(f)$.
+\end{theorem}
+
+The proof of the lower bound encodes each search path as a binary codeword (right $=1$,
+down $=0$) and applies Shannon's source coding theorem~\cite[App.~B.2]{fu25}. For a perfect
+oracle ($p=f$) the two theorems together show that the structure is optimal within about a
+factor of two plus an additive constant, with probability at least $0.99$---this is the precise
+meaning of ``near-optimal''.
+
+\begin{corollary}[Zipf queries, {\cite[Lemma~2.3, Cor.~2.4]{fu25}}]
+If $f_i \propto i^{-s}$, then the expected search time with a perfect oracle is $O(1)$ for
+$s>1$ and $O(\log n)$ for $s \le 1$.
+\end{corollary}
+
+\begin{lemma}[Noisy oracle, {\cite[Lemma~2.5]{fu25}}]
+If the predictions satisfy $p_i \ge \alpha f_i - \beta$ for all $i$, with $\beta <
+\alpha/(4n)$, the bound of Theorem~2.1 holds for the perfect oracle up to an additive
+$2\log(2/\alpha)$.
+\end{lemma}
+
+The noisy-oracle condition limits only \emph{under}-estimates of the true frequencies.
+Robustness to arbitrarily wrong predictions is stated in a remark after Lemma~2.5 rather than as
+a theorem: by Lemma~B.6 the number of levels is at most $10+\log n$ with probability at least
+$0.99$ regardless of the predictions, so a search still takes $O(\log n)$ time, within a
+constant factor of an oblivious skip list. Fu et al.\ report speed-ups of $1.33$--$7.76\times$ on
+synthetic Zipf data and $1.45\times$ and $1.63\times$ on the AOL and CAIDA traces~\cite[\S4,
+App.~D.1]{fu25}.
+
+One further observation arose while implementing the construction: with perfectly uniform
+predictions ($p_i=1/n$ for all $i$) the threshold $p_i\ge 2^0/n$ holds for every item, so every
+item is placed on paper level~1 and levels~0 and~1 are identical, adding roughly one step to
+every search. The paper does not discuss this case.
+
+\subsection{A brief survey of other follow-up work}
+
+\paragraph{The Skip List Cookbook~\cite{pugh90cookbook}.} Pugh's technical report shows that
+skip lists are ``as versatile as balanced trees''. \emph{Search fingers} keep, for each level,
+the rightmost node to the left of the previous search, so a search for an element $k$ positions
+away takes $O(\log k)$ expected time (\S3.1). Two skip lists can be \emph{merged} by moving as
+many elements as possible from one list in each step, which is optimal for all inputs (\S3.2);
+\emph{concatenation} is a special case. \emph{Splitting} and concatenation take $O(\log n)$
+expected time (\S3.3). Storing with every forward pointer the number of nodes it skips supports
+rank operations such as ``find the $k$-th element'' (\S3.4).
+
+\paragraph{Biased skip lists~\cite{bagchi02}.} Bagchi, Buchsbaum and Goodrich studied skip lists
+whose search paths are adapted to non-uniform access frequencies. We were unable to obtain the
+paper and therefore do not describe its construction or bounds. Pugh had already noted that for
+highly skewed query distributions, self-adjusting trees or ``a skip list augmented by a cache''
+may be preferable to a plain skip list~\cite[``Non-uniform query distribution'']{pugh90}; the
+learning-augmented skip list of \cref{sec:learned} addresses the same setting with predictions.
+
+\paragraph{S3~\cite{zhang19}.} S3 is an in-memory skip-list index built for Alibaba Cloud's
+customised RocksDB. It combines a cache-sensitive top layer of \emph{guard entries} that route
+searches with a \emph{semi-ordered} skip list underneath that supports highly concurrent
+inserts, lookups and range queries; a learned model chooses the guard entries from the data and
+query distribution. S3 reaches performance comparable to recent in-memory indexes and can
+replace the skip list of LevelDB and RocksDB~\cite[\S1, \S3, \S5--6]{zhang19}.
+
+\paragraph{Jiffy~\cite{kobus22}.} Jiffy is described by its authors as the first lock-free,
+linearizable ordered key-value index offering both atomic batch updates and consistent
+snapshots. It is a multiversioned lock-free skip list whose entries are grouped into immutable
+\emph{revisions}; version numbers come from the processor's time-stamp counter, and revision
+sizes adapt to contention through lock-free node splits and merges. Large batch updates are up
+to $7.4\times$ more efficient than in lock-based competitors~\cite[\S1, \S3, \S4.3]{kobus22}.
+(Our copy of~\cite{kobus22} is the arXiv version of the PPoPP paper.)
+
+\paragraph{B-skiplist~\cite{luo25}.} The B-skiplist stores several keys per node and promotes
+with probability $\Theta(1/B)$ for a node size $B$ of about a cache line, so that finds and
+inserts take a logarithmic number of cache-line transfers in expectation, matching B-trees. With a
+single-pass top-down insertion and a simple top-down concurrency-control scheme, it achieves
+$2$--$9\times$ the throughput of state-of-the-art concurrent skip lists, including Java's
+\texttt{ConcurrentSkipListMap}, on 128 threads, and $3.5$--$103\times$ lower 99th-percentile
+latency~\cite[\S2.2--\S5]{luo25}.
+
+%======================================================================
+\section{Implementation and experimental results}
+\label{sec:experiments}
+%======================================================================
+
+\subsection{Implementation and methodology}
+
+All structures were implemented in Python~3.15 using only the standard library for the data
+structures and \texttt{numpy}, \texttt{pandas} and \texttt{matplotlib} for the experiments:
+Pugh's skip list (\cref{alg:randomlevel,alg:search,alg:insdel}), an AVL tree with single and
+double rotations, the top-down 1-2-3 skip list of \cref{sec:det}, and the learning-augmented
+skip list of \cref{sec:learned} with three oracles. The \emph{exact} oracle returns the true
+frequencies; the \emph{noisy} oracle multiplies each frequency by a factor $c^U$ with $U$
+uniform on $[-1,1]$ and $c=4$ (so each factor lies in $[1/4,4]$) and renormalises; the
+\emph{wrong} oracle randomly permutes the true frequency vector across the keys.
+
+Every structure is instrumented with counters for key comparisons, pointer moves (right moves
+and drops), pointer writes and, for the AVL tree, rotations. Because Python timings are
+dominated by interpreter overhead and vary between machines, \emph{comparison and pointer
+counts are our primary measure}, and wall-clock times (experiments 4 and~8) are secondary. Our
+comparison counter also counts the final equality test, so for Pugh's search it reports the path
+length plus two rather than Pugh's ``plus one''; this convention is fixed throughout. Each
+experiment is repeated over five fixed random seeds, and figures show the mean with error bars
+of $\pm1$ standard deviation across seeds. To keep the full experimental run within about ten
+minutes of pure Python, experiments 2--7 use $n$ up to $10^5$ (experiment~6 uses $n=2^{16}$ to
+match Pugh's Figure~8), and experiment~8 uses three seeds at $n=10^5$ and a single seed at
+$n=10^6$. Correctness was checked by 113 automated tests that compare every structure against
+Python's built-in set and sorted list on random operation sequences, check the 1-2-3 gap
+invariant after every operation on small inputs, and reproduce the worked figures
+of~\cite{munro92}.
+
+\subsection{\texorpdfstring{Experiment 1: search cost versus $n$}{Experiment 1: search cost versus n}}
+\label{sec:exp1}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.82\textwidth]{exp1_search_cost.png}
+\caption{Experiment 1: mean comparisons per successful search for $n=10^3$ to $10^6$
+(5 seeds, 20{,}000 searches each), with Pugh's bound $\Lp/p+1/(1-p)+1$ overlaid.}
+\label{fig:exp1}
+\end{figure}
+
+\begin{table}[htbp]
+\centering
+\caption{Mean comparisons per search (experiment 1), $\pm$ standard deviation over 5 seeds.}
+\label{tab:exp1}
+\begin{tabular}{lcccccc}
+\toprule
+$n$ & skip $p=\tfrac12$ & skip $p=\tfrac14$ & AVL & 1-2-3 & bound $p=\tfrac12$ & bound $p=\tfrac14$ \\
+\midrule
+$10^3$ & $20.17\pm1.35$ & $19.60\pm1.47$ & $14.26\pm0.15$ & $15.90\pm0.10$ & 22.93 & 22.26 \\
+$10^4$ & $27.00\pm0.77$ & $25.28\pm0.85$ & $19.34\pm0.07$ & $20.64\pm0.11$ & -- & -- \\
+$10^5$ & $33.25\pm1.04$ & $33.06\pm2.80$ & $24.37\pm0.15$ & $24.96\pm0.34$ & -- & -- \\
+$10^6$ & $39.62\pm1.46$ & $38.05\pm0.84$ & $29.48\pm0.14$ & $29.78\pm0.07$ & 42.86 & 42.20 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+All four structures grow logarithmically (\cref{fig:exp1,tab:exp1}). Both skip lists stay below
+Pugh's bound at every size; at $n=10^6$ the measured means are $39.62$ ($p=1/2$) and $38.05$
+($p=1/4$) against bounds of $42.86$ and $42.20$. Skip lists make $1.3$--$1.4\times$ as many
+comparisons as the AVL tree, which Pugh acknowledges~\cite[``Constant factors'']{pugh90}: the
+skip list trades comparisons for simplicity. The 1-2-3 skip list is $1$--$12\%$ above the AVL
+tree, and the gap shrinks with $n$. At $n=10^6$ it makes $29.78 \approx 1.49\lg n$
+comparisons, against the ``about $1.2\lg n$'' reported in~\cite[\S5]{munro92}. Because that
+paper does not specify how comparisons are counted (three-way or two-way, and whether the
+sentinel tests are included), we regard this figure as not reproduced rather than contradicted.
+
+\subsection{\texorpdfstring{Experiments 2 and 3: space and the choice of $p$}{Experiments 2 and 3: space and the choice of p}}
+\label{sec:exp23}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.82\textwidth]{exp2_space.png}
+\caption{Experiment 2: average pointers per node against $1/(1-p)$ at $n=10^5$, and total
+pointers as a function of $n$.}
+\label{fig:exp2}
+\end{figure}
+
+The measured number of pointers per node matches $1/(1-p)$ to within $0.1\%$ for every $p$ from
+$0.05$ to $0.8$ (\cref{fig:exp2}); for example $2.0011$ at $p=1/2$, $1.3340$ at $p=1/4$ and
+$5.0009$ at $p=0.8$. It is also flat in $n$ ($1.979$ at $n=10^3$ and $2.001$ at $n=10^5$ for
+$p=1/2$), so total space is linear, as \cref{thm:space} predicts.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.68\textwidth]{exp3_p_table.png}
+\caption{Experiment 3: reproduction of Pugh's Table 1 at $n=10^5$.}
+\label{fig:exp3}
+\end{figure}
+
+\Cref{tab:ptable,fig:exp3} reproduce Pugh's table. The pointer counts agree to three decimals.
+The measured search costs follow Pugh's normalised times closely and are lowest at $p=1/e$
+($0.911$). For small $p$ the measured values lie below Pugh's column ($1.793$ against $2$ at
+$p=1/16$) because his table normalises only the leading term $\Lp/p$; normalising the full
+bound gives $1.891$, much closer to the measurement.
+
+\subsection{Experiment 4: insertion order}
+\label{sec:exp4}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{exp4_insertion_order.png}
+\caption{Experiment 4: random, sorted and reverse-sorted insertion of $n=10^5$ keys into a skip
+list ($p=1/2$) and an AVL tree: (a) comparisons per insertion, (b) rotations per insertion,
+(c) wall-clock time per insertion, (d) search cost of the finished structure.}
+\label{fig:exp4}
+\end{figure}
+
+\begin{table}[htbp]
+\centering
+\caption{Effect of insertion order at $n=10^5$ (experiment 4, means over 5 seeds).}
+\label{tab:exp4}
+\begin{tabular}{llcccc}
+\toprule
+& & \multicolumn{3}{c}{per insertion} & search \\
+\cmidrule{3-5}
+structure & order & comparisons & rotations & time ($\mu$s) & afterwards \\
+\midrule
+skip list $p=\tfrac12$ & random  & 31.06 & 0    & 2.39 & 33.25 \\
+                       & sorted  & 33.20 & 0    & 1.97 & 33.75 \\
+                       & reverse & 17.05 & 0    & 1.23 & 32.94 \\
+\midrule
+AVL tree               & random  & 23.18 & 0.70 & 5.34 & 24.37 \\
+                       & sorted  & 31.38 & 1.00 & 5.58 & 23.91 \\
+                       & reverse & 15.69 & 1.00 & 4.94 & 24.16 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The finished skip list does not depend on the insertion order: its search cost is about $33$
+comparisons for random, sorted and reverse-sorted input alike (\cref{tab:exp4}, panel~(d) of
+\cref{fig:exp4}), confirming that the shape is determined only by the coin flips. The cost of the
+individual insertions, however, \emph{does} depend on the order. Reverse-sorted insertions cost
+$17.05$ comparisons against $31$--$33$ for the other orders, because every new key is the
+smallest so far and its search ends near the header. The dependence is in the favourable
+direction---no order makes a skip list slower than random input---but it means the statement
+``the skip list's cost does not depend on the input order'' is true of the structure, not of
+every operation. The AVL tree remains balanced as well, but it needs one rotation per insertion
+on sorted or reverse-sorted input and $0.70$ on random input; the skip list needs none.
+
+\subsection{Experiment 5: update cost}
+\label{sec:exp5}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.85\textwidth]{exp5_update_cost.png}
+\caption{Experiment 5: (a) comparisons per search, insertion and deletion; (b) pointer writes
+per insertion and deletion at $n=10^5$ against $2/(1-p)$ and $1/(1-p)$.}
+\label{fig:exp5}
+\end{figure}
+
+Insertions and deletions make exactly as many comparisons as a search for the same key
+($33.26$, $33.22$ and $33.22$ for search, insertion and deletion at $p=1/2$, $n=10^5$). The
+pointer writes are constant in $n$ and match the predictions of \cref{thm:space}: $4.01$ per
+insertion and $2.01$ per deletion for $p=1/2$ (theory $4$ and $2$), and $2.66$ and $1.33$ for
+$p=1/4$ (theory $2.67$ and $1.33$). An update is therefore a search plus $O(1)$ expected work
+(\cref{fig:exp5}).
+
+\subsection{Experiment 6: variability}
+\label{sec:exp6}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.85\textwidth]{exp6_variability.png}
+\caption{Experiment 6: distribution of search path lengths at $n=2^{16}$ (5 seeds, every key
+searched) for $p=1/2$, $1/4$ and $1/8$.}
+\label{fig:exp6}
+\end{figure}
+
+\begin{table}[htbp]
+\centering
+\caption{Search path length at $n=2^{16}$ (experiment 6; 327{,}680 searches per $p$). ``Upper
+s.d.'' is the standard deviation of Pugh's upper-bound variable.}
+\label{tab:exp6}
+\begin{tabular}{lccccccc}
+\toprule
+$p$ & mean & Pugh bound & s.d. & upper s.d. & 99th pct. & max & $\Pr[\text{path} > 2\times\text{mean}]$ \\
+\midrule
+$1/2$ & 29.33 & 34.00 & 4.86  & 5.83  & 42 & 60  & 0.0006\% \\
+$1/4$ & 28.50 & 33.33 & 8.54  & 9.40  & 53 & 77  & 0.38\% \\
+$1/8$ & 35.72 & 43.81 & 13.70 & 15.84 & 76 & 125 & 1.59\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The mean path length is below Pugh's bound for every $p$, and the spread grows quickly as $p$
+decreases (\cref{tab:exp6,fig:exp6}): the standard deviation rises from $4.86$ at $p=1/2$ to
+$13.70$ at $p=1/8$, and the probability that a path exceeds twice the mean rises from
+$0.0006\%$ to $1.59\%$. No search exceeded three times the mean for $p=1/2$ or $p=1/4$. This is
+exactly the reason Pugh gives for preferring $p=1/2$ when variability matters: $p=1/4$ has the
+same mean cost but a much wider distribution.
+
+\subsection{Experiment 7: the learning-augmented skip list}
+\label{sec:exp7}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{exp7_learned.png}
+\caption{Experiment 7: learning-augmented versus standard skip list on Zipf queries
+($n=10^5$, 50{,}000 queries, 5 seeds). (a) Search steps against the entropy lower bound and the
+Theorem~2.1 bound; (b) comparisons relative to the standard skip list; (c) cost against $n$ at
+$s=0.5$ and $s=2$. All variants use the early-exit search.}
+\label{fig:exp7}
+\end{figure}
+
+\begin{table}[htbp]
+\centering
+\caption{Mean comparisons per query at $n=10^5$ (experiment 7, early-exit search for all
+variants).}
+\label{tab:exp7}
+\begin{tabular}{lcccc}
+\toprule
+Zipf $s$ & standard & exact oracle & noisy oracle & wrong oracle \\
+\midrule
+0.5 & 45.88 & 47.19 & 46.73 & 49.00 \\
+1.0 & 46.05 & 33.27 & 33.48 & 49.82 \\
+1.5 & 46.36 & 14.48 & 15.66 & 50.55 \\
+2.0 & 46.24 & 8.68 ($0.19\times$) & 11.42 ($0.25\times$) & 51.52 ($1.11\times$) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\Cref{tab:exp7,fig:exp7} compare the learning-augmented skip list with a standard skip list
+($p=1/2$) on queries drawn from a Zipf distribution with exponent $s$ from $0.5$ to $2.0$. All
+variants use the early-exit search, so only the levels differ. Three findings stand out.
+
+\emph{Skew decides the benefit.} At $s=0.5$ the learned levels give no improvement (exact
+oracle $47.19$ against $45.88$ comparisons). As $s$ grows the benefit increases steadily, and at
+$s=2$ the exact oracle needs only $0.19\times$ the comparisons of the standard list. Panel~(c)
+shows the predicted dependence on $n$: at $s=2$ the exact oracle's search path stays flat
+($3.51$, $4.21$ and $4.19$ steps for $n=10^3$, $10^4$ and $10^5$) while the standard list grows
+logarithmically ($14.68$, $23.25$ and $29.91$). This matches the corollary: $O(1)$ for $s>1$,
+$O(\log n)$ for $s\le1$. In panel~(a) the exact oracle always lies between the entropy lower
+bound and the Theorem~2.1 upper bound; at $s=2$, for example, it takes $4.19$ steps between
+$H(f)=2.36$ and the bound $24.71$.
+
+\emph{Noise costs little.} The noisy oracle, whose predictions are off by up to a factor of four,
+stays close to the exact oracle ($0.25\times$ the standard cost at $s=2$).
+
+\emph{Wrong predictions are cheap.} With shuffled frequencies the learned list costs
+$1.07$--$1.12\times$ the standard list across all skews, consistent with the remark
+of~\cite{fu25} that the structure stays within a constant factor of an oblivious skip list.
+
+Finally, the early-exit search itself has a cost: on the standard list it makes about $46$
+comparisons per query against about $33$ for Pugh's search at the same $n$, because it adds an
+equality test on every level. With Pugh's search, on the other hand, the learned levels give no
+benefit at all (cost ratio $1.01$--$1.07$ for every oracle and skew), so the two
+ingredients---predicted levels and early exit---only help together.
+
+\subsection{Experiment 8: running time}
+\label{sec:exp8}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.62\textwidth]{exp8_wallclock.png}
+\caption{Experiment 8: wall-clock time per insertion, search and deletion for the skip list
+($p=1/2$), the AVL tree and the 1-2-3 skip list, for random, sorted and reverse-sorted
+insertion orders. Each seed's value is the median of repeated runs; points show the mean over
+seeds.}
+\label{fig:exp8}
+\end{figure}
+
+\begin{table}[htbp]
+\centering
+\caption{Wall-clock time per operation in $\mu$s, random insertion order (experiment 8; mean
+over seeds of per-seed medians; $n=10^6$ uses one seed). Entries are skip list / AVL / 1-2-3.}
+\label{tab:exp8}
+\begin{tabular}{lccc}
+\toprule
+$n$ & insert & search & delete \\
+\midrule
+$10^3$ & 1.41 / 3.13 / 1.90 & 0.90 / 0.45 / 0.66 & 1.23 / 2.72 / 2.09 \\
+$10^4$ & 1.78 / 4.21 / 2.62 & 1.28 / 0.59 / 0.87 & 1.59 / 3.80 / 2.77 \\
+$10^5$ & 2.65 / 5.45 / 3.29 & 2.47 / 0.83 / 1.22 & 2.77 / 4.99 / 3.57 \\
+$10^6$ & 3.89 / 6.83 / 4.76 & 4.08 / 1.40 / 2.11 & 4.21 / 6.58 / 5.09 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\Cref{fig:exp8,tab:exp8} compare running times. The picture splits by operation. For updates
+the skip list is clearly fastest: it inserts about $1.8$--$2.4\times$ and deletes about
+$1.6$--$2.4\times$ faster than the AVL tree, because it performs no rebalancing. For searches
+the AVL tree is $2$--$3\times$ faster, consistent with its roughly $25\%$ fewer comparisons and
+the lower cost of each step in our implementation. The 1-2-3 skip list lies between the two for
+every operation. Sorted and reverse orders give the same ranking, and the skip list's insertion
+time is lowest for reverse-sorted input, in line with experiment~4. In Pugh's own C
+measurements the AVL tree searched at $0.91\times$ the skip-list time while the skip list
+inserted and deleted $1.55\times$ and $1.46\times$ faster~\cite[Table~2]{pugh90}; our results
+show the same pattern with a larger search gap. Pugh's conclusion that skip lists are ``about as
+fast as highly optimized balanced tree algorithms''~\cite[``Conclusions'']{pugh90} therefore
+holds here for updates but not for searches. Absolute times are specific to our machine and to
+CPython, and should be read only as relative comparisons.
+
+%======================================================================
+\section{Discussion}
+\label{sec:discussion}
+%======================================================================
+
+\subsection{Skip lists in real systems}
+
+Skip lists have become a standard component of systems software. LevelDB, RocksDB and HBase keep
+their in-memory write buffer (the \emph{MemTable}) as a skip list, because it needs no
+rebalancing and can be flushed to disk easily~\cite[\S1--2]{zhang19}. Redis implements its
+sorted sets with a skip list combined with a hash table~\cite{redis}. Java's
+\texttt{ConcurrentSkipListMap} is the standard library's concurrent ordered map and serves as a
+baseline in recent work on concurrent skip lists~\cite[\S5.1]{luo25}. A common thread is
+concurrency: as Pugh already observed, the purely local updates of a skip list make concurrent
+algorithms much simpler than for balanced trees~\cite[``Additional work on skip
+lists'']{pugh90}. Jiffy~\cite{kobus22} pushes this to lock-free batch updates and snapshots, S3
+\cite{zhang19} to a learned routing layer over a concurrent skip list, and the
+B-skiplist~\cite{luo25} to cache-friendly blocked nodes with top-down concurrency control.
+
+\subsection{Limitations}
+
+The bounds of a skip list are expected rather than worst-case, so a single operation can be slow
+with small probability. For most applications the tail bounds of \cref{sec:analysis} make this
+irrelevant, but hard real-time systems need either a safety margin or a deterministic variant
+such as the 1-2-3 skip list. Skip lists also make more comparisons than balanced trees (about
+$1.3$--$1.4\times$ in experiment~1) and follow more pointers, which matters when comparisons are
+expensive or memory access is the bottleneck; experiment~8 shows this as slower searches in
+practice. The randomness is safe only if adversaries cannot observe the levels. On our side, the
+experiments are in pure Python with reduced sizes for the most expensive configurations, and the
+running-time comparisons depend on interpreter costs; the comparison counts are the more
+portable result.
+
+The learning-augmented skip list has its own limitations. Its guarantees depend on the early-exit
+search, which costs extra comparisons on uniform workloads, and on skew: it helps substantially
+only when $s>1$. Its construction is static, so the structure must be rebuilt when the
+predictions or the key set change.
+
+\subsection{Open directions}
+
+Several questions follow naturally from this study.
+\begin{itemize}
+\item \emph{Dynamic learning-augmented skip lists.} The construction of~\cite{fu25} assigns levels
+once for a fixed key set. A dynamic version would need to insert new keys with predicted levels,
+adjust levels as predictions drift, and do both without destroying the independence that the
+analysis relies on. It is not clear whether the consistency and robustness guarantees survive
+such updates.
+\item \emph{Cheaper early exit.} Our measurements show that the early-exit search adds an equality
+test on every level. Testing for equality only on levels that contain guaranteed (high-frequency)
+nodes, or caching the comparison result, might retain the benefit on skewed workloads without the
+overhead on uniform ones.
+\item \emph{Cache behaviour.} Pointer chasing makes skip-list searches slower than tree searches in
+practice. Blocking keys into cache-line-sized nodes~\cite{luo25} narrows this gap; combining
+blocked nodes with frequency-based promotion is a natural next step.
+\item \emph{Exact constants for the 1-2-3 skip list.} Our measured $1.49\lg n$ comparisons versus
+the reported $1.2\lg n$ suggest that the average-case behaviour of deterministic skip lists is
+sensitive to the comparison model and to the insertion order; a precise average-case analysis
+under a stated counting convention would settle this.
+\end{itemize}
+
+%======================================================================
+\section{Conclusion}
+\label{sec:conclusion}
+%======================================================================
+
+Pugh's skip list achieves the expected performance of a balanced search tree with a sorted linked
+list and a coin. Its analysis is elementary---a backwards walk, a one-line recurrence and
+linearity of expectation---yet tight, and it holds for every input sequence. Our implementation
+confirms every quantitative claim we tested: search costs below $\Lp/p+1/(1-p)+1$ up to
+$n=10^6$, $1/(1-p)$ pointers per node, update costs equal to a search plus a constant number of
+pointer writes, and Pugh's table for the choice of $p$, including the larger variability for
+small $p$. The deterministic 1-2-3 skip list shows that the same layered structure can carry a
+2-3-4 tree and worst-case guarantees, at the price of more complex updates. The
+learning-augmented skip list shows that the levels can also carry information about the
+workload: with good predictions and an early-exit search, highly skewed queries are answered in
+near-constant time, and wrong predictions cost only about ten percent. In practice the skip list
+remains what Pugh proposed it to be: not the fastest search structure, but one of the simplest
+correct ones, and an excellent basis for concurrent and adaptive designs.
+
+%======================================================================
+\begin{thebibliography}{9}
+%======================================================================
+
+\bibitem{pugh90}
+W.~Pugh.
+Skip lists: a probabilistic alternative to balanced trees.
+\emph{Communications of the ACM}, 33(6):668--676, 1990.
+
+\bibitem{pugh90cookbook}
+W.~Pugh.
+A skip list cookbook.
+Technical Report UMIACS-TR-89-72.1, University of Maryland, 1990.
+
+\bibitem{munro92}
+J.~I. Munro, T.~Papadakis and R.~Sedgewick.
+Deterministic skip lists.
+In \emph{Proc. 3rd ACM-SIAM Symposium on Discrete Algorithms (SODA)}, pp.~367--375, 1992.
+
+\bibitem{bagchi02}
+A.~Bagchi, A.~L. Buchsbaum and M.~T. Goodrich.
+Biased skip lists.
+In \emph{ISAAC 2002}, LNCS 2518, 2002.
+
+\bibitem{zhang19}
+J.~Zhang, S.~Wu, Z.~Tan et al.
+S3: a scalable in-memory skip-list index for key-value store.
+\emph{PVLDB}, 12(12), 2019.
+
+\bibitem{kobus22}
+T.~Kobus, M.~Kokoci\'nski and P.~T. Wojciechowski.
+Jiffy: a lock-free skip list with batch updates and snapshots.
+In \emph{PPoPP}, pp.~400--415, 2022.
+
+\bibitem{fu25}
+C.~Fu, B.~G. Nguyen, J.~H. Seo, R.~Zesch and S.~Zhou.
+Learning-augmented search data structures.
+In \emph{ICLR}, 2025. \url{https://arxiv.org/abs/2402.10457}.
+
+\bibitem{luo25}
+Y.~Luo, S.~Hao, B.~Wheatman, P.~Pandey and H.~Xu.
+Bridging cache-friendliness and concurrency: a locality-optimized in-memory B-skiplist.
+In \emph{ICPP}, 2025. \url{https://arxiv.org/abs/2507.21492}.
+
+\bibitem{redis}
+Redis.
+Sorted set implementation, source file \texttt{src/t\_zset.c}.
+\url{https://github.com/redis/redis}.
+
+\end{thebibliography}
+
+\end{document}
