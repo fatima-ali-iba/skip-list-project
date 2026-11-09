@@ -98,7 +98,7 @@ def plot(df: pd.DataFrame) -> None:
     ax1.set_xlabel("number of keys n")
     ax1.set_ylabel("comparisons per operation")
     ax1.set_title("(a) Insert/delete search the same path as a search")
-    ax1.legend(loc="upper left", ncol=2, fontsize=7.5)
+    ax1.legend(loc="upper center", bbox_to_anchor=(0.5, -0.19), ncol=2, fontsize=7.5)
 
     x = np.arange(len(PS))
     w = 0.2
@@ -115,7 +115,7 @@ def plot(df: pd.DataFrame) -> None:
     ax2.set_ylabel("pointer updates per operation")
     ax2.set_title(f"(b) Pointer updates per insert/delete (n = {NS[-1]:,})")
     ax2.legend(loc="upper right")
-    fig.text(0.5, -0.02, "Error bars: ±1 s.d. over 5 seeds.", ha="center", fontsize=8.5)
+    fig.text(0.78, -0.02, "Error bars: ±1 s.d. over 5 seeds.", ha="center", fontsize=8.5)
     save_figure(fig, "exp5_update_cost")
 
 

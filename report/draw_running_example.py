@@ -236,13 +236,15 @@ def main() -> None:
     fig, ax = plt.subplots(figsize=(10, 3.9))
     hl = {KEYS.index(k) + 1: c for k, c in [(45, "#ffd8d8"), (12, "#ffe9c7"), (60, "#fff6c7")]}
     epath = early_exit_path(KEYS, llev, lsl.level, 45)
-    draw_list(ax, KEYS, llev, max(llev), highlight=hl, path=epath)
+    # The last step only looks at x.forward[lv] and finds the key; it is not a move,
+    # so draw it dashed like Pugh's final step in Ex. 2.
+    draw_list(ax, KEYS, llev, max(llev), highlight=hl, path=epath[:-1], final_step=(epath[-2], epath[-1]))
     for i, k in enumerate(KEYS):
         ax.text(i + 1, -0.35, f"{FREQ_COUNTS[k]}%", ha="center", va="top", fontsize=7.5, color="#555555")
     ax.text(-0.75, -0.35, "f:", ha="right", va="top", fontsize=7.5, color="#555555")
     ax.set_ylim(-0.7, max(llev) + 0.8)
     ax.set_title(f"Ex. 6  Learning-augmented skip list [7], exact oracle (f = query share). 45 is guaranteed level {d[KEYS.index(45)] + 1};\n"
-                 f"early-exit search(45) stops on L{lsl.level} after {ee['pointer_moves']} move(s); Pugh's search needs {pu['pointer_moves']}")
+                 f"early-exit search(45) stops on L{lsl.level} after {ee['pointer_moves']} move(s) (dashed: 45 is seen ahead, not moved to); Pugh's search needs {pu['pointer_moves']}")
     save(fig, "ex6_learned.png")
 
 

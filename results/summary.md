@@ -96,13 +96,16 @@ always descends to level 1, the learned levels give no benefit (`pugh_mean_compa
 34.55 vs 34.12 at s = 2). Early-exit search does more comparisons than Pugh's on the standard list
 (≈46 vs ≈33) because of the extra equality test per step.
 
-## 8. Wall clock (exp8_wallclock.csv), random order, median µs per operation
+## 8. Wall clock (exp8_wallclock.csv), random order, µs per operation
+
+Each seed's value is the median of its repeated runs; the table gives the mean of those over seeds,
+the same statistic the figure plots.
 
 | n | insert: skip / AVL / 1-2-3 | search: skip / AVL / 1-2-3 | delete: skip / AVL / 1-2-3 |
 |---|---|---|---|
-| 10^3 | 1.41 / 3.10 / 1.86 | 0.91 / 0.45 / 0.65 | 1.21 / 2.71 / 2.07 |
-| 10^4 | 1.80 / 4.28 / 2.67 | 1.33 / 0.61 / 0.89 | 1.62 / 3.83 / 2.80 |
-| 10^5 | 2.39 / 5.48 / 3.21 | 2.19 / 0.83 / 1.23 | 2.63 / 5.01 / 3.60 |
+| 10^3 | 1.41 / 3.13 / 1.90 | 0.90 / 0.45 / 0.66 | 1.23 / 2.72 / 2.09 |
+| 10^4 | 1.78 / 4.21 / 2.62 | 1.28 / 0.59 / 0.87 | 1.59 / 3.80 / 2.77 |
+| 10^5 | 2.65 / 5.45 / 3.29 | 2.47 / 0.83 / 1.22 | 2.77 / 4.99 / 3.57 |
 | 10^6 (1 seed) | 3.89 / 6.83 / 4.76 | 4.08 / 1.40 / 2.11 | 4.21 / 6.58 / 5.09 |
 
 In Python the skip list inserts and deletes faster than AVL (no rebalancing work), but AVL searches
